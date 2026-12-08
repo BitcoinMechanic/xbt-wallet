@@ -126,6 +126,10 @@ public final class NodeService extends Service {
             status = "Onion peer reachable through Tor";
         }
     }
+    /** The embedded node did not answer in time, so the outcome of the request is unknown. */
+    public static final class ResponseTimeout extends Exception {
+        ResponseTimeout() { super("Node response timed out. Check status before trying again."); }
+    }
     public byte[] rpc(String method, MessageLite request) throws Exception {
         if (isRemote()) {
             if (remote == null) throw new Exception("Remote node is not connected. Check Remote Control settings.");
@@ -139,7 +143,7 @@ public final class NodeService extends Service {
         Lndmobile.class.getMethod(method, byte[].class, Callback.class).invoke(null, request.toByteArray(), callback);
         try { return result.get(45, TimeUnit.SECONDS); }
         catch (ExecutionException e) { throw new Exception(e.getCause().getMessage(), e.getCause()); }
-        catch (TimeoutException e) { throw new Exception("Node response timed out. Check status before trying again."); }
+        catch (TimeoutException e) { throw new ResponseTimeout(); }
     }
     public Stateservice.WalletState walletState() throws Exception {
         if (isRemote()) return rpcReady ? Stateservice.WalletState.SERVER_ACTIVE : Stateservice.WalletState.WAITING_TO_START;

@@ -1876,7 +1876,13 @@ public final class MainActivity extends Activity {
                 for (LightningOuterClass.PendingChannelsResponse.WaitingCloseChannel c : pending.getWaitingCloseChannelsList()) button(channelLabelPrefix(c.getChannel().getChannelPoint()) + "Waiting to close\n" + channelBalances(c.getChannel().getLocalBalance(), c.getChannel().getRemoteBalance()), () -> pendingChannelDetails(c.getChannel(), "Waiting to close"));
                 Button add = button(prefs.getBoolean("hasEverHadChannel", false) ? "Open Another Channel" : "Open Channel", this::coins);
                 add.setEnabled(info.getSyncedToChain() && balance.getConfirmedBalance() > 0 && !prefs.getBoolean("opening", false));
-                if (prefs.getBoolean("opening", false)) text("A submission is recorded. Check its status before submitting again.");
+                if (prefs.getBoolean("opening", false)) {
+                    text("A submission is recorded. Check its status before submitting again.");
+                    button("Clear recorded submission", () -> new WalletDialogBuilder().setTitle("Clear the recorded submission?")
+                        .setMessage("Check the channel list first. If the earlier request went through, its channel is listed here as pending or open. Clearing the record allows a new channel request.")
+                        .setNegativeButton("Cancel", null)
+                        .setPositiveButton("Clear", (dialog, which) -> { prefs.edit().putBoolean("opening", false).apply(); channelList(); }).show());
+                }
                 else if (!add.isEnabled()) text("Opening needs a synchronized wallet and confirmed funds.");
                 button("Refresh", this::channelList); button("Home", this::home);
             });
@@ -2017,7 +2023,7 @@ public final class MainActivity extends Activity {
                         .setPositiveButton("Close Channel", (dialog, which) -> closeChannel(channel, fee)).show();
                 } catch (Exception e) { error(e); }
             });
-            close.setEnabled(channel.getActive() && closing.isEmpty());
+            close.setEnabled(channel.getActive() && CloseRecord.allowsCooperative(closing));
             if (!channel.getActive()) text("Reconnect to the peer before closing cooperatively.");
             Button force = button("Force close", () -> {
                 String remoteNote = node != null && node.isRemote()
@@ -2032,7 +2038,7 @@ public final class MainActivity extends Activity {
                     .setPositiveButton("Force close", (dialog, which) -> closeChannel(channel, 0, true)).show();
             });
             styleDestructiveButton(force);
-            force.setEnabled(closing.isEmpty());
+            force.setEnabled(CloseRecord.allowsForce(closing));
         }
         updateChannelDetailAmounts.run();
         if (displayUnit() == 2) fetchFiatRates();
@@ -2079,7 +2085,8 @@ public final class MainActivity extends Activity {
     private void closeChannel(LightningOuterClass.Channel channel, long fee, boolean force) {
         work(() -> {
             final String key = "channel-close-" + channel.getChannelPoint();
-            if (prefs.contains(key)) throw new Exception("A close request is already recorded. Check channel status before any further attempt.");
+            // A stalled cooperative close must not block the force close that resolves it; see CloseRecord.
+            if (!CloseRecord.allows(prefs.getString(key, ""), force)) throw new Exception("A close request is already recorded. Check channel status before any further attempt.");
             // Re-read the node immediately before a user-authorized submission.
             LightningOuterClass.ListChannelsResponse current = LightningOuterClass.ListChannelsResponse.parseFrom(node.rpc("listChannels", LightningOuterClass.ListChannelsRequest.getDefaultInstance()));
             boolean found = false, online = false;
@@ -2090,7 +2097,7 @@ public final class MainActivity extends Activity {
                 }
             if (!found || (!force && !online)) throw new Exception("This channel is no longer available for this close. Refresh the channel list.");
             LightningOuterClass.CloseChannelRequest request = channelCloseRequest(channel, fee, force);
-            if (!prefs.edit().putString(key, (force ? "Force close" : "Close") + " requested. Check Channels for confirmation progress.").commit())
+            if (!prefs.edit().putString(key, CloseRecord.requested(force)).commit())
                 throw new Exception("Could not save close request.");
             runOnUiThread(() -> { if (!isDestroyed() && channel.getChannelPoint().equals(detailChannelPoint)) channelDetails(channel); });
             node.closeChannel(request.toByteArray(), new lndmobile.RecvStream() {
@@ -2099,15 +2106,15 @@ public final class MainActivity extends Activity {
                     try {
                         LightningOuterClass.CloseStatusUpdate update = LightningOuterClass.CloseStatusUpdate.parseFrom(data == null ? new byte[0] : data);
                         terminal = update.hasChanClose();
-                        String status = terminal ? "Channel closed." : update.hasClosePending()
-                            ? "Closing transaction broadcast. Waiting for confirmation." : "Close requested. Waiting for the peer.";
-                        prefs.edit().putString(key, status).commit();
+                        // The channel is gone once the close confirms, so its record has nothing left to guard.
+                        if (terminal) prefs.edit().remove(key).commit();
+                        else prefs.edit().putString(key, update.hasClosePending() ? CloseRecord.BROADCAST : CloseRecord.WAITING_FOR_PEER).commit();
                         runOnUiThread(() -> { if (!isDestroyed() && channel.getChannelPoint().equals(detailChannelPoint)) channelDetails(channel); });
                     } catch (Exception e) { onError(e); }
                 }
                 public void onError(Exception e) {
                     if (terminal) return;
-                    prefs.edit().putString(key, "Close status needs checking: " + e.getMessage() + ". Refresh Channels before attempting anything else.").commit();
+                    prefs.edit().putString(key, CloseRecord.needsChecking(e.getMessage())).commit();
                     runOnUiThread(() -> { if (!isDestroyed() && channel.getChannelPoint().equals(detailChannelPoint)) channelDetails(channel); });
                 }
             });
@@ -3316,7 +3323,14 @@ public final class MainActivity extends Activity {
                                     throw new Exception("Could not save peer address.");
                                 if (!connected) node.rpc("connectPeer", LightningOuterClass.ConnectPeerRequest.newBuilder().setAddr(LightningOuterClass.LightningAddress.newBuilder().setPubkey(p[0]).setHost(p[1])).build());
                                 if (!prefs.edit().putBoolean("opening", true).commit()) throw new Exception("Could not record submission");
-                                node.rpc("openChannelSync", req.build()); prefs.edit().putBoolean("hasEverHadChannel", true).putBoolean("opening", false).commit(); runOnUiThread(this::home);
+                                try { node.rpc("openChannelSync", req.build()); }
+                                catch (NodeService.ResponseTimeout e) { throw e; } // Outcome unknown: keep the record.
+                                catch (Exception e) {
+                                    // The embedded node answered with an error, so nothing was submitted.
+                                    if (!node.isRemote()) prefs.edit().putBoolean("opening", false).commit();
+                                    throw e;
+                                }
+                                prefs.edit().putBoolean("hasEverHadChannel", true).putBoolean("opening", false).commit(); runOnUiThread(this::home);
                             })).show());
                         });
                     } catch (Exception e) { error(e); }
